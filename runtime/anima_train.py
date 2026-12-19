@@ -24,7 +24,10 @@ from pathlib import Path
 #   不包含该 backend，运行时会 emit `TORCH_WARN_ONCE("expandable_segments not supported
 #   on this platform")` 并强制 disable。为避免 Windows 用户看无用 warning，只在 Linux 设。
 # - setdefault 不覆盖用户已显式设置的值。
-if sys.platform.startswith("linux"):
+if sys.platform.startswith("linux") and not (os.path.exists("/dev/kfd") or os.path.exists("/dev/dxg")):
+    # ROCm (native /dev/kfd or WSL /dev/dxg) exposes GPU via HIP;
+    # expandable_segments currently triggers hipErrorInvalidValue in .to(cuda)
+    # on RX 7900 XTX + torch 2.14 ROCm.
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 # 脚本在 runtime/ 下按裸脚本启动（`python runtime/anima_train.py`）。

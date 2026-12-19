@@ -169,11 +169,25 @@ _COMFY_TE_TEXT_PREFIXES = ("model.layers.", "model.embed_tokens.", "model.norm."
 
 
 def _comfy_te_single_file(model_path: Path) -> Path | None:
-    """目录是 comfy 单文件 TE 布局时返回权重文件；HF 分片布局返回 None。"""
+    """目录是 comfy 单文件 TE 布局时返回权重文件；HF 分片/整目录布局返回 None。"""
     if (model_path / "model.safetensors.index.json").exists():
         return None
     candidates = sorted(model_path.glob("*.safetensors"))
-    return candidates[0] if len(candidates) == 1 else None
+    if len(candidates) != 1:
+        return None
+    # 官方 HF 单文件（未分片）同样是 *.safetensors 一个文件，但键以
+    # language_model./visual. 开头；comfy 打包则把 text 侧挂在 model.* 下。
+    candidate = candidates[0]
+    try:
+        from safetensors import safe_open
+
+        with safe_open(str(candidate), framework="pt", device="cpu") as handle:
+            keys = set(handle.keys())
+        if "language_model.embed_tokens.weight" in keys or "model.language_model.embed_tokens.weight" in keys:
+            return None
+    except Exception:
+        pass
+    return candidate
 
 
 def _load_comfy_single_file_te(
@@ -295,6 +309,21 @@ def _default_model_loader(
     if single is not None:
         return _load_comfy_single_file_te(model_path, single, device, dtype)
     logger.info(msg("train.loading_text_encoder_file", path=model_path))
+    # 官方 Krea-2-Raw HF 目录的 config.architectures 为 Qwen3VLModel（纯基座，
+    # 非 ForConditionalGeneration）；二者权重键前缀不同，必须按架构类加载。
+    from transformers import AutoConfig
+    config = AutoConfig.from_pretrained(str(model_path), local_files_only=True)
+    architectures = list(getattr(config, "architectures", []) or [])
+    if "Qwen3VLModel" in architectures:
+        from transformers import Qwen3VLModel
+        model = Qwen3VLModel.from_pretrained(
+            str(model_path),
+            dtype=dtype,
+            local_files_only=True,
+            low_cpu_mem_usage=True,
+            device_map={"": str(device)},
+        )
+        return model.eval().requires_grad_(False)
     model = Qwen3VLForConditionalGeneration.from_pretrained(
         str(model_path),
         dtype=dtype,
