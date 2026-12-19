@@ -226,37 +226,55 @@ class VarlenTextStack:
         return {_CACHE_TENSOR_KEY: context}
 
     def _prepare_caption_sidecars(self) -> None:
-        contexts: dict[str, Tensor] = {}
+        # 大图集（6000+ 唯一 caption × 15MB context）不能把全部 context 攒在
+        # 内存或 dict 里：上游原实现先汇总 contexts 最后统一写盘，会在数千张
+        # 时 OOM。这里只记录「哪些 caption 已有有效缓存」，编码一条/一批就
+        # 立刻写盘并释放，内存占用恒定。
+        cached_captions: set[str] = set()
         missing_entries: dict[str, list[TextCacheEntry]] = {}
         for caption, entries in self._caption_entries.items():
-            context = None
+            has_cached = False
             for entry in entries:
                 cached = self._context_from_payload(self.store.read_caption(entry))
                 if cached is None:
                     missing_entries.setdefault(caption, []).append(entry)
-                elif context is None:
-                    context = cached
-            if context is not None:
-                contexts[caption] = context
+                else:
+                    has_cached = True
+            if has_cached:
+                cached_captions.add(caption)
 
         to_encode = [
-            caption for caption in self._caption_entries if caption not in contexts
+            caption for caption in self._caption_entries if caption not in cached_captions
         ]
         if self._caption_entries:
             if to_encode:
                 logger.info(msg(
                     "train.text_cache_hits",
-                    hit=len(contexts), total=len(self._caption_entries),
+                    hit=len(cached_captions), total=len(self._caption_entries),
                     todo=len(to_encode),
                 ))
             else:
                 logger.info(msg(
                     "train.text_cache_all_hit", n=len(self._caption_entries),
                 ))
-        contexts.update(self._encode_in_chunks(to_encode, log_progress=True))
-        for caption, entries in missing_entries.items():
-            for entry in entries:
-                self.store.write_caption(entry, self._payload(contexts[caption]))
+        if to_encode:
+            stride = max(10, len(to_encode) // 10)
+            next_mark = stride
+            done = 0
+            for start in range(0, len(to_encode), self.cache_batch_size):
+                chunk = to_encode[start:start + self.cache_batch_size]
+                encoded = self._encode_many(chunk)
+                for caption, context in zip(chunk, encoded):
+                    tensor = context.detach().cpu().contiguous()
+                    for entry in missing_entries.get(caption, []):
+                        self.store.write_caption(entry, self._payload(tensor))
+                done += len(chunk)
+                if done >= next_mark or done == len(to_encode):
+                    logger.info(msg(
+                        "train.text_cache_progress", done=done, total=len(to_encode),
+                    ))
+                    while next_mark <= done:
+                        next_mark += stride
 
     def _prepare_prompt_bundle(self) -> None:
         if not self._prompt_captions:
